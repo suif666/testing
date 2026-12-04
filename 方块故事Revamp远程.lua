@@ -195,9 +195,33 @@ local function SetFlyingState(enemy, state)
     pcall(function() enemy:SetAttribute("Flying", state) end)
 end
 
--- ==================== Godmode（原版机制：Moves 文件夹 DMGTable 注入） ====================
+-- ==================== Godmode（原版机制：ReplicatedStorage.Moves 文件夹 DMGTable 注入） ====================
+-- 原版还原：遍历 ReplicatedStorage.Moves（Folder 过滤），对每个 move：
+--   ① 解析 move 现有 DMGTable 的元素个数（Could not determine element count for DMGTable string on move '%s'）
+--   ② 生成等长全 0 列表 → SetAttribute("DMGTable", "["..concat(zeros,",").."]")
+--   ③ 另注入 SetAttribute("Damage", 0)
+-- 恢复时写回保存的原值。
 local function GetMoves()
-    return Character:FindFirstChild("Moves")
+    local rs = game:GetService("ReplicatedStorage")
+    local m = rs:FindFirstChild("Moves")
+    if not m then
+        m = Character:FindFirstChild("Moves")
+    end
+    return m
+end
+
+-- 解析 "[a,b,c]" 形式的 DMGTable 元素个数；失败返回 nil
+local function CountDMGTableElements(dmg)
+    if type(dmg) ~= "string" then return nil end
+    local t = dmg:match("^%s*%[(.-)%]%s*$")
+    if not t then
+        -- 容错：去掉两端括号后直接数逗号
+        t = dmg:gsub("^%s*%[", ""):gsub("%]%s*$", "")
+    end
+    if t == nil or t == "" then return nil end
+    local n = 0
+    for _ in t:gmatch(",") do n = n + 1 end
+    return n + 1
 end
 
 local function EnableGodmode()
@@ -208,29 +232,53 @@ local function EnableGodmode()
     end
     Notify("Godmode", "Processing moves in: " .. moves:GetFullName() .. ". Godmode Enabling: true")
     S._GodmodeMoves = {}
+    local injected, skipped = 0, 0
     for _, move in ipairs(moves:GetChildren()) do
-        local ok, dmgt = pcall(function() return move:GetAttribute("DMGTable") end)
-        S._GodmodeMoves[move.Name] = { DMGTable = ok and dmgt or nil }
-        local setok, err = pcall(function()
-            move:SetAttribute("DMGTable", "[" .. table.concat({ 0, 0, 0, 0, 0 }, ",") .. "]")
-        end)
-        if setok then
-            Notify("Godmode", ("SUCCESS: Setting DMGTable for '%s'"):format(move.Name))
-        else
-            Notify("Godmode", ("Error setting DMGTable string for %s: %s"):format(move.Name, tostring(err)))
+        if move:IsA("Folder") then
+            local saved = {}
+            -- 保存原值（DMGTable + Damage）
+            local ok1, oldDMG = pcall(function() return move:GetAttribute("DMGTable") end)
+            local ok2, oldDmg = pcall(function() return move:GetAttribute("Damage") end)
+            saved.DMGTable = (ok1 and oldDMG ~= nil) and oldDMG or nil
+            saved.Damage = (ok2 and oldDmg ~= nil) and oldDmg or nil
+            -- 元素计数：按原版逻辑从现有 DMGTable 解析；无值/解析失败则跳过并通知
+            local count = CountDMGTableElements(ok1 and oldDMG or nil)
+            if not count then
+                Notify("Godmode", ("Could not determine element count for DMGTable string on move '%s'"):format(move.Name))
+                skipped = skipped + 1
+            else
+                local zeros = {}
+                for i = 1, count do zeros[i] = 0 end
+                local target = "[" .. table.concat(zeros, ",") .. "]"
+                local setok, err = pcall(function()
+                    move:SetAttribute("DMGTable", target)
+                    move:SetAttribute("Damage", 0)
+                end)
+                if setok then
+                    S._GodmodeMoves[move.Name] = saved
+                    injected = injected + 1
+                    Notify("Godmode", ("SUCCESS: Setting DMGTable for '%s' to string: %s"):format(move.Name, target))
+                else
+                    Notify("Godmode", ("Error setting DMGTable string for %s: %s"):format(move.Name, tostring(err)))
+                end
+            end
         end
     end
+    Notify("Godmode", ("Finished processing moves for Godmode ON. (injected=%d, skipped=%d)"):format(injected, skipped))
 end
 
 local function DisableGodmode()
     local moves = GetMoves()
     if not moves then return end
     for _, move in ipairs(moves:GetChildren()) do
-        local saved = S._GodmodeMoves[move.Name]
-        if saved then
-            pcall(function()
-                if saved.DMGTable ~= nil then move:SetAttribute("DMGTable", saved.DMGTable) end
-            end)
+        if move:IsA("Folder") then
+            local saved = S._GodmodeMoves[move.Name]
+            if saved then
+                pcall(function()
+                    if saved.DMGTable ~= nil then move:SetAttribute("DMGTable", saved.DMGTable) end
+                    if saved.Damage ~= nil then move:SetAttribute("Damage", saved.Damage) end
+                end)
+            end
         end
     end
     S._GodmodeMoves = {}
