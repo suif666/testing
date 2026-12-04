@@ -1,6 +1,12 @@
--- 方块故事 Revamp（远程脚本格式，挂主脚本"方块故事" Tab）
--- 原版: Block Tales Revamp - TexRBLX（混淆还原后按功能重写）
--- 主脚本需设置：getgenv().Tabs.BTSTab（或 getgenv().SutureBTSTab）
+-- 方块故事 Revamp v2（远程脚本格式，挂主脚本"方块故事" Tab）
+-- 原版: Block Tales Revamp - TexRBLX（混淆还原后按【真实机制】重写）
+-- v2 修正（基于反汇编实证）：
+--   ★ Auto Guard = 检测敌人武器附件上的 "exclamation" 提示 → 按空格格挡
+--     （原版: "New potential Attachment found:" + task.spawn(V4,附件) + "Space pressed for X"）
+--     enable 时检查游戏卡片 "Training Wheels"（原版会警告）
+--   ★ Auto Sword = PlayerGui.HUD.DOITNOW.Meter.Div 精确路径，变红 → 延迟 → 空格
+--   ★ Auto Launcher = 手持 Launcher 且物品有 "exclamation" 子对象（可发射标记）→ 空格
+--   ★ 全部动作 = 虚拟空格键（原版 SendKeyEvent Space 确认）
 
 if getgenv().__SUTURE_BTS_REVAMP_LOADED then
     return
@@ -17,23 +23,21 @@ end
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local PlayerGui = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
 
 local Player = Players.LocalPlayer
 local Character = Player.Character or Player.CharacterAdded:Wait()
 local HRP = Character:WaitForChild("HumanoidRootPart")
-local Humanoid = Character:WaitForChild("Humanoid")
 
 local function RefreshCharacter()
     Character = Player.Character or Player.CharacterAdded:Wait()
     HRP = Character:WaitForChild("HumanoidRootPart")
-    Humanoid = Character:WaitForChild("Humanoid")
 end
 Player.CharacterAdded:Connect(function()
     task.wait(0.5)
     RefreshCharacter()
 end)
 
--- 通知（主脚本有全局 notify 就用，没有就 print）
 local Notify = function(title, content)
     pcall(function()
         local n = getgenv().__SUIF_NOTIFY or getgenv().Notify
@@ -43,6 +47,17 @@ local Notify = function(title, content)
             print("[" .. tostring(title) .. "] " .. tostring(content))
         end
     end)
+end
+
+-- ==================== 动作核心（原版 V4 函数：虚拟空格） ====================
+local lastSpaceAt = 0
+local function SpacePress()
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+        task.wait(0.05)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+    end)
+    lastSpaceAt = os.clock()
 end
 
 -- ==================== 工具 ====================
@@ -74,31 +89,17 @@ end
 
 local function GetEnemies()
     local list = {}
-    local function collect(obj)
-        if not obj then return end
-        for _, child in ipairs(obj:GetChildren()) do
-            local hum = child:FindFirstChildOfClass("Humanoid")
-            if child:IsA("Model") and hum and hum.Health > 0 and not hum:IsDead() then
-                table.insert(list, child)
+    for _, obj in ipairs({ workspace:FindFirstChild("Enemies"), workspace:FindFirstChild("Arena") }) do
+        if obj then
+            for _, child in ipairs(obj:GetChildren()) do
+                local hum = child:FindFirstChildOfClass("Humanoid")
+                if child:IsA("Model") and hum and hum.Health > 0 and not hum:IsDead() then
+                    table.insert(list, child)
+                end
             end
         end
     end
-    collect(workspace:FindFirstChild("Enemies"))
-    collect(workspace:FindFirstChild("Arena"))
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= Player and p.Character and p.Character:FindFirstChildOfClass("Humanoid") then
-            table.insert(list, p.Character)
-        end
-    end
     return list
-end
-
-local function SpacePress()
-    pcall(function()
-        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-        task.wait(0.05)
-        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
-    end)
 end
 
 local function DistTo(enemy)
@@ -109,6 +110,82 @@ local function DistTo(enemy)
     return math.huge
 end
 
+-- ★ 原版 Auto Guard 检测：敌人武器附件上的 "exclamation" 提示（游戏自己的攻击预警）
+local function EnemyRaisingWeapon(enemy)
+    if not enemy then return false end
+    for _, desc in ipairs(enemy:GetDescendants()) do
+        if desc:IsA("Attachment") and desc.Parent and desc.Parent.Parent then
+            local excla = desc:FindFirstChild("exclamation")
+            if excla then
+                return true
+            end
+        end
+    end
+    -- 兼容：武器模型上的 exclamation
+    for _, desc in ipairs(enemy:GetDescendants()) do
+        if desc.Name == "exclamation" and desc.Parent and desc.Parent:IsA("BasePart") then
+            return true
+        end
+    end
+    return false
+end
+
+-- ★ 原版 Auto Sword 的 MeterDiv 精确路径：PlayerGui.HUD.DOITNOW.Meter.Div
+local MeterDiv
+local function GetMeterDiv()
+    if MeterDiv and MeterDiv.Parent then return MeterDiv end
+    pcall(function()
+        MeterDiv = PlayerGui:WaitForChild("HUD", 5)
+            :WaitForChild("DOITNOW", 5)
+            :WaitForChild("Meter", 5)
+            :WaitForChild("Div", 5)
+    end)
+    return MeterDiv
+end
+
+local function MeterDivIsRed()
+    local meter = GetMeterDiv()
+    if not meter then return false end
+    local ok, c = pcall(function()
+        if meter:IsA("BasePart") then return meter.Color end
+        return meter:GetAttribute("Color") or meter.BackgroundColor3
+    end)
+    if not ok then return false end
+    local r, g = 0, 0
+    pcall(function()
+        r, g = c.R, c.G
+    end)
+    return r > 0.55 and g < 0.45
+end
+
+-- ★ 原版 Launcher 检测：物品上有 "exclamation"（可发射标记）
+local function ItemReadyToFire(item)
+    if not item then return false end
+    local excla = item:FindFirstChild("exclamation")
+    if excla then return true end
+    -- 兼容：物品模型里的子对象带 exclamation
+    for _, d in ipairs(item:GetDescendants()) do
+        if d.Name == "exclamation" then return true end
+    end
+    return false
+end
+
+local function NearFishingSpot()
+    local spots = FindDescendants("FishingSpot")
+    if #spots == 0 then
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d.Name:lower():find("fish") and d:IsA("BasePart") then table.insert(spots, d) end
+        end
+    end
+    for _, spot in ipairs(spots) do
+        local pos = spot:IsA("BasePart") and spot.Position or (spot.PrimaryPart and spot.PrimaryPart.Position)
+        if pos and HRP and (HRP.Position - pos).Magnitude < 40 then
+            return true
+        end
+    end
+    return false
+end
+
 local function GetFlyingState(enemy)
     local ok, v = pcall(function() return enemy:GetAttribute("Flying") end)
     return ok and v
@@ -116,6 +193,47 @@ end
 
 local function SetFlyingState(enemy, state)
     pcall(function() enemy:SetAttribute("Flying", state) end)
+end
+
+-- ==================== Godmode（原版机制：Moves 文件夹 DMGTable 注入） ====================
+local function GetMoves()
+    return Character:FindFirstChild("Moves")
+end
+
+local function EnableGodmode()
+    local moves = GetMoves()
+    if not moves then
+        Notify("Godmode", "Moves folder not found. Cannot apply damage attributes.")
+        return
+    end
+    Notify("Godmode", "Processing moves in: " .. moves:GetFullName() .. ". Godmode Enabling: true")
+    S._GodmodeMoves = {}
+    for _, move in ipairs(moves:GetChildren()) do
+        local ok, dmgt = pcall(function() return move:GetAttribute("DMGTable") end)
+        S._GodmodeMoves[move.Name] = { DMGTable = ok and dmgt or nil }
+        local setok, err = pcall(function()
+            move:SetAttribute("DMGTable", "[" .. table.concat({ 0, 0, 0, 0, 0 }, ",") .. "]")
+        end)
+        if setok then
+            Notify("Godmode", ("SUCCESS: Setting DMGTable for '%s'"):format(move.Name))
+        else
+            Notify("Godmode", ("Error setting DMGTable string for %s: %s"):format(move.Name, tostring(err)))
+        end
+    end
+end
+
+local function DisableGodmode()
+    local moves = GetMoves()
+    if not moves then return end
+    for _, move in ipairs(moves:GetChildren()) do
+        local saved = S._GodmodeMoves[move.Name]
+        if saved then
+            pcall(function()
+                if saved.DMGTable ~= nil then move:SetAttribute("DMGTable", saved.DMGTable) end
+            end)
+        end
+    end
+    S._GodmodeMoves = {}
 end
 
 -- ==================== 状态 ====================
@@ -134,104 +252,23 @@ local S = {
     _GodmodeMoves = {}, _FlyingSaved = {},
 }
 
--- ==================== 功能逻辑 ====================
-local function GetMoves()
-    return Character:FindFirstChild("Moves")
-end
-
-local function EnableGodmode()
-    local moves = GetMoves()
-    if not moves then
-        Notify("Godmode", "Moves folder not found. Cannot apply damage attributes.")
-        return
-    end
-    Notify("Godmode", "Processing moves in: " .. moves:GetFullName() .. ". Godmode Enabling: true")
-    S._GodmodeMoves = {}
-    for _, move in ipairs(moves:GetChildren()) do
-        local saved = {
-            Damage = pcall(function() return move:GetAttribute("Damage") end) and move:GetAttribute("Damage") or nil,
-            DMGTable = pcall(function() return move:GetAttribute("DMGTable") end) and move:GetAttribute("DMGTable") or nil,
-        }
-        S._GodmodeMoves[move.Name] = saved
-        local ok, err = pcall(function()
-            move:SetAttribute("DMGTable", "[" .. table.concat({ 0, 0, 0, 0, 0 }, ",") .. "]")
-        end)
-        if ok then
-            Notify("Godmode", ("SUCCESS: Setting DMGTable for '%s'"):format(move.Name))
-        else
-            Notify("Godmode", ("Error setting DMGTable string for %s: %s"):format(move.Name, tostring(err)))
-        end
-    end
-end
-
-local function DisableGodmode()
-    local moves = GetMoves()
-    if not moves then return end
-    for _, move in ipairs(moves:GetChildren()) do
-        local saved = S._GodmodeMoves[move.Name]
-        if saved then
-            pcall(function()
-                if saved.DMGTable ~= nil then move:SetAttribute("DMGTable", saved.DMGTable) end
-                if saved.Damage ~= nil then move:SetAttribute("Damage", saved.Damage) end
-            end)
-        end
-    end
-    S._GodmodeMoves = {}
-end
-
-local function FindMeterDiv()
-    for _, child in ipairs(Character:GetDescendants()) do
-        if child.Name:lower():find("meter") or child.Name:find("MeterDiv") then
-            return child
-        end
-    end
-    return nil
-end
-
-local function EnemyAttacking(enemy)
-    local root = enemy:FindFirstChild("HumanoidRootPart")
-    if not root then return false end
-    for _, child in ipairs(enemy:GetDescendants()) do
-        if child:IsA("Attachment") or child.Name:lower():find("sword") or child.Name:lower():find("weapon") then
-            local parent = child.Parent
-            local torso = enemy:FindFirstChild("UpperTorso") or enemy:FindFirstChild("Torso")
-            if parent and parent:IsA("BasePart") and torso and parent.Position.Y > torso.Position.Y + 1.2 then
-                return true
-            end
-        end
-    end
-    return false
-end
-
-local function NearFishingSpot()
-    local spots = FindDescendants("FishingSpot")
-    if #spots == 0 then
-        spots = {}
-        for _, d in ipairs(workspace:GetDescendants()) do
-            if d.Name:lower():find("fish") and d:IsA("BasePart") then table.insert(spots, d) end
-        end
-    end
-    for _, spot in ipairs(spots) do
-        local pos = spot:IsA("BasePart") and spot.Position or (spot.PrimaryPart and spot.PrimaryPart.Position)
-        if pos and HRP and (HRP.Position - pos).Magnitude < 40 then
-            return true
-        end
-    end
-    return false
-end
-
 -- ==================== UI ====================
 Tab:Paragraph({
-    Title = "方块故事 Revamp",
-    Desc = "原 Block Tales Revamp（TexRBLX）功能移植\n格挡 / 剑术 / 投掷 / 钓鱼 / 加速 / 上帝 / 飞行 / 传送",
+    Title = "方块故事 Revamp v2",
+    Desc = "原 Block Tales Revamp（TexRBLX）功能移植（真实机制版）\n格挡需游戏内启用 Training Wheels 卡片\n格挡 / 剑术 / 投掷 / 钓鱼 / 加速 / 上帝 / 飞行 / 传送",
 })
 
 Tab:Section({ Title = "自动格挡", Icon = "shield", Opened = false })
 Tab:Toggle({
     Title = "Auto Guard (Attachment Method)",
-    Desc = "敌人举起武器时自动按空格格挡",
+    Desc = "检测敌人武器附件 exclamation 提示 → 自动空格格挡（需 Training Wheels 卡片）",
     Value = false,
-    Callback = function(v) S.AutoGuard = v end,
+    Callback = function(v)
+        S.AutoGuard = v
+        if v then
+            Notify("Auto Guard", "You must enable the card Training Wheels in order for auto guard to work!")
+        end
+    end,
 })
 Tab:Slider({
     Title = "Auto Guard Delay (seconds)",
@@ -245,7 +282,7 @@ Tab:Slider({
 Tab:Section({ Title = "自动剑术", Icon = "swords", Opened = false })
 Tab:Toggle({
     Title = "Auto Sword Helper",
-    Desc = "MeterDiv 变红后延迟释放攻击",
+    Desc = "MeterDiv 变红后延迟释放攻击（PlayerGui.HUD.DOITNOW.Meter.Div）",
     Value = false,
     Callback = function(v) S.AutoSword = v end,
 })
@@ -267,7 +304,7 @@ Tab:Toggle({
 Tab:Section({ Title = "自动投掷", Icon = "target", Opened = false })
 Tab:Toggle({
     Title = "Auto Launcher",
-    Desc = "手持 Launcher 时自动发射",
+    Desc = "手持 Launcher 且带 exclamation（可发射标记）时自动空格发射",
     Value = false,
     Callback = function(v) S.AutoLauncher = v end,
 })
@@ -487,7 +524,7 @@ Tab:Button({
 Tab:Section({ Title = "传送设置", Icon = "rotate-3d", Opened = false })
 Tab:Toggle({
     Title = "TP Back",
-    Desc = "传送后自动返回原位置（Teleport-walk style speed. 0 = Off. Higher values = faster.）",
+    Desc = "传送后自动返回原位置",
     Value = false,
     Callback = function(v) S.TpBack = v end,
 })
@@ -514,10 +551,10 @@ RunService.Heartbeat:Connect(function()
         end)
     end
 
-    -- Auto Guard
+    -- ★ Auto Guard（原版机制：exclamation 附件 → 空格）
     if S.AutoGuard and now > S._GuardCd then
         for _, e in ipairs(GetEnemies()) do
-            if DistTo(e) < 20 and EnemyAttacking(e) then
+            if DistTo(e) < 25 and EnemyRaisingWeapon(e) then
                 SpacePress()
                 S._GuardCd = now + S.AutoGuardDelay
                 Notify("Auto Guard", "Space pressed for " .. (e.Name or "object"))
@@ -526,30 +563,26 @@ RunService.Heartbeat:Connect(function()
         end
     end
 
-    -- Auto Sword
+    -- ★ Auto Sword（原版机制：MeterDiv 变红 → 延迟 → 空格）
     if S.AutoSword and now > S._SwordCd then
-        local meter = FindMeterDiv()
-        if meter then
-            local ok, color = pcall(function()
-                return meter:IsA("BasePart") and meter.Color or meter:GetAttribute("Color")
+        if MeterDivIsRed() then
+            S._SwordCd = now + S.SwordReleaseDelay + 0.5
+            task.delay(S.SwordReleaseDelay, function()
+                if S.AutoSword and MeterDivIsRed() then
+                    SpacePress()
+                    Notify("AutoSword", "MeterDiv turned RED. Starting release delay timer.")
+                end
             end)
-            if ok and color and type(color) == "userdata" and color.r > 0.6 and color.g < 0.4 then
-                S._SwordCd = now + S.SwordReleaseDelay
-                task.delay(S.SwordReleaseDelay, function()
-                    if S.AutoSword then
-                        SpacePress()
-                        Notify("AutoSword", "MeterDiv turned RED. Starting release delay timer.")
-                    end
-                end)
-            end
         end
     end
 
-    -- Auto Launcher
+    -- ★ Auto Launcher（原版机制：Launcher + exclamation → 空格）
     if S.AutoLauncher and now > S._LauncherCd then
-        if FindItem("Launcher") then
+        local launcher = FindItem("Launcher")
+        if launcher and ItemReadyToFire(launcher) then
+            task.wait(0.05)
             SpacePress()
-            S._LauncherCd = now + 0.5
+            S._LauncherCd = now + 0.6
             Notify("Auto Launcher", "Fired!")
         end
     end
@@ -623,4 +656,4 @@ RunService.Heartbeat:Connect(function()
     end
 end)
 
-print("[方块故事Revamp] 功能已挂载：Auto Guard / Sword / Launcher / Dynamite / Superball / Linebounce / Fish / Speed / Godmode / Flying / TP")
+print("[方块故事Revamp v2] 真实机制版已挂载：exclamation 格挡 / MeterDiv 剑术 / Launcher 发射 / 全部空格触发")
