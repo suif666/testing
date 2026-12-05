@@ -134,24 +134,26 @@ local function DistTo(enemy)
 end
 
 -- 空格点按（按下+抬起）
-local function SpacePress()
+-- ★ 原版调用: R:SendKeyEvent(isDown, Space, false, game) —— 封装等效于
+--   VirtualInputManager:SendKeyEvent(Enum.KeyCode.Space, isDown, false, game)
+--   参数顺序: 键在前、按下状态在后（Roblox 签名 SendKeyEvent(InputObject, IsDown)）
+local function SendKey(isDown)
     pcall(function()
-        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-        task.wait(0.05)
-        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+        VirtualInputManager:SendKeyEvent(Enum.KeyCode.Space, isDown, false, game)
     end)
+end
+local function SpacePress()
+    SendKey(true)
+    task.wait(0.05)
+    SendKey(false)
 end
 
 -- 空格按住（原版 AutoSword 用：按下后由延迟控制松开）
 local function SpaceDown()
-    pcall(function()
-        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-    end)
+    SendKey(true)
 end
 local function SpaceUp()
-    pcall(function()
-        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
-    end)
+    SendKey(false)
 end
 
 local function GetFlyingState(enemy)
@@ -352,15 +354,36 @@ local Combat = win:Tab({ Title = "战斗", Icon = "swords" })
 local Misc = win:Tab({ Title = "杂项", Icon = "sparkles" })
 
 -- ─── Auto Guard ───
+-- ★ 原版机制：监听 PlayerGui.DescendantAdded（游戏新增 UI/敌人攻击预警元素）
+--   → 回调按空格格挡。这里保留 Heartbeat 轮询 exclamation 兜底（双保险）。
+local AutoGuard_Conn
+local function EnableAutoGuard()
+    S.AutoGuard = true
+    Notify("Auto Guard", "You must enable the card Training Wheels in order for auto guard to work!")
+    if not AutoGuard_Conn then
+        AutoGuard_Conn = PlayerGui.DescendantAdded:Connect(function(desc)
+            if not S.AutoGuard then return end
+            -- 新出现的元素：若与敌人攻击预警相关（exclamation / 名字含提示）则格挡
+            if desc.Name == "exclamation" then
+                SpacePress()
+                Notify("Auto Guard", "Space pressed for " .. tostring(desc.Parent and desc.Parent.Name or "object"))
+            end
+        end)
+    end
+end
+local function DisableAutoGuard()
+    S.AutoGuard = false
+    if AutoGuard_Conn then
+        AutoGuard_Conn:Disconnect()
+        AutoGuard_Conn = nil
+    end
+end
 Combat:Section({ Title = "自动格挡", Icon = "shield" })
 Combat:Toggle({
     Title = "Auto Guard (exclamation Method)", Desc = "检测敌人武器 exclamation 预警 → 空格格挡（需 Training Wheels 卡片）",
     Value = false,
     Callback = function(v)
-        S.AutoGuard = v
-        if v then
-            Notify("Auto Guard", "You must enable the card Training Wheels in order for auto guard to work!")
-        end
+        if v then EnableAutoGuard() else DisableAutoGuard() end
     end,
 })
 Combat:Slider({
