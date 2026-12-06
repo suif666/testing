@@ -1,4 +1,4 @@
--- 自瞄类 远程脚本 v3（解决屏幕抽搐 / 锁不住人）
+-- 自瞄类 远程脚本 v3.5（意图切换：准星偏离即换人，根治"想打别人却锁死"）
 --
 -- 依赖主脚本提供 AimbotTab：getgenv().Tabs.AimbotTab 或 getgenv().SutureAimbotTab
 --
@@ -65,8 +65,9 @@ local defaultAimbot = {
 	-- v3 新增
 	Method = "转角色（推荐）",   -- 转角色 / 转相机
 	LockMouse = false,          -- 转相机模式下是否冻结鼠标视角（默认关：靠渲染优先级就够了）
-	LockTime = 0.35,            -- 锁定后多久才允许换目标
-	SwitchGain = 30,            -- 新目标要比当前优多少 % 才换
+	LockTime = 0.2,             -- 锁定后多久才允许换目标（0.35→0.2：死守时间减半，更跟手）
+	SwitchGain = 15,            -- 新目标要比当前优多少 % 才换（30→15：门槛减半，更容易换）
+	SwitchIntent = 0.6,         -- 意图切换：准星偏离当前目标超过 FOV 的多少比例就判定"玩家想换人"，立刻换
 	Deadzone = 6,               -- 屏幕像素死区
 	YawOnly = true,             -- 只转水平（转角色时强制开）
 }
@@ -331,18 +332,56 @@ local function pickTarget()
 		return valid[1]
 	end
 
-	-- 锁定期内死守当前目标
-	if tick() - lock.lockedAt < (tonumber(Aimbot.LockTime) or 0.35) then
+	-- ══ 意图优先：玩家准星已经明显偏离当前目标 → 说明在瞄别人，立刻放人 ══
+	-- 这是"想打另一个人却锁在其他人身上"的根治：
+	-- 只要玩家准星离开当前目标超过 FOV×SwitchIntent，就不再死守，
+	-- 直接选"准星最近"的目标（谁在你准星下就打谁，完全跟手）。
+	local cam = workspace.CurrentCamera
+	if cam then
+		local center = cam.ViewportSize / 2
+		local currentPart = current.part
+		if currentPart and currentPart.Parent then
+			local pos, onScreen = cam:WorldToViewportPoint(currentPart.Position)
+			if onScreen then
+				local dist = (Vector2.new(pos.X, pos.Y) - center).Magnitude
+				local intentLimit = (tonumber(Aimbot.Fov) or 200) * (tonumber(Aimbot.SwitchIntent) or 0.6)
+				if dist > intentLimit then
+					-- 准星已离旧目标很远：按"准心优先"选新的，跳过锁定期/门槛
+					local bestByScreen = nil
+					local bestDist = math.huge
+					for _, c in ipairs(valid) do
+						local p2 = c.part
+						if p2 and p2.Parent then
+							local sp, ok2 = cam:WorldToViewportPoint(p2.Position)
+							if ok2 then
+								local d2 = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+								if d2 < bestDist then
+									bestDist = d2
+									bestByScreen = c
+								end
+							end
+						end
+					end
+					if bestByScreen then
+						return bestByScreen
+					end
+				end
+			end
+		end
+	end
+
+	-- 锁定期内死守当前目标（准星还贴着目标时防横跳）
+	if tick() - lock.lockedAt < (tonumber(Aimbot.LockTime) or 0.2) then
 		return current
 	end
 
 	-- 锁定期过了：新目标的优劣分要比当前目标高出「门槛」分才换
-	-- 例：门槛 20，当前目标 55 分，新目标 80 分 → 差 25 ≥ 20 → 换
-	--     门槛 20，当前目标 55 分，新目标 70 分 → 差 15 <  20 → 继续锁当前目标
+	-- 例：门槛 15，当前目标 55 分，新目标 80 分 → 差 25 ≥ 15 → 换
+	--     门槛 15，当前目标 55 分，新目标 65 分 → 差 10 <  15 → 继续锁当前目标
 	local best = valid[1]
 	if best and best.char ~= current.char then
 		local gain = best.quality - current.quality
-		if gain >= (tonumber(Aimbot.SwitchGain) or 30) then
+		if gain >= (tonumber(Aimbot.SwitchGain) or 15) then
 			return best
 		end
 	end
@@ -640,9 +679,19 @@ local uiOk, uiErr = pcall(function()
 		Title = "换目标门槛(分)",
 		Desc = "新目标要比当前目标「好」多少分才换（满分100）。0 = 有更好的就换；调大更黏更稳",
 		Step = 5,
-		Value = { Min = 0, Max = 100, Default = Aimbot.SwitchGain or 30 },
+		Value = { Min = 0, Max = 100, Default = Aimbot.SwitchGain or 15 },
 		Callback = function(v)
-			Aimbot.SwitchGain = tonumber(v) or 30
+			Aimbot.SwitchGain = tonumber(v) or 15
+		end
+	})
+
+	Tab:Slider({
+		Title = "意图切换灵敏度",
+		Desc = "准星偏离当前目标超过 FOV 的多少比例就判定「你想打别人」，立刻换到准星下最近的目标。\n0.6 = 偏过半屏才换（稳）；0.3 = 稍微偏就换（跟手）；0 = 关闭意图检测",
+		Step = 0.05,
+		Value = { Min = 0, Max = 1, Default = Aimbot.SwitchIntent or 0.6 },
+		Callback = function(v)
+			Aimbot.SwitchIntent = tonumber(v) or 0.6
 		end
 	})
 
@@ -715,4 +764,4 @@ if not uiOk then
 	warn("[自瞄类] Tab UI 创建失败:", uiErr)
 end
 
-print("[自瞄类] v3 已加载（转角色/转相机双模式 + 目标粘滞 + 帧率无关平滑）")
+print("[自瞄类] v3.5 已加载（意图切换 + 目标粘滞 + 帧率无关平滑）")
