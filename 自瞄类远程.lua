@@ -1,4 +1,4 @@
--- 自瞄类 远程脚本 v3.5（意图切换：准星偏离即换人，根治"想打别人却锁死"）
+-- 自瞄类 远程脚本 v3.6（意图切换 + 去掉换目标门槛，逻辑更简单）
 --
 -- 依赖主脚本提供 AimbotTab：getgenv().Tabs.AimbotTab 或 getgenv().SutureAimbotTab
 --
@@ -65,8 +65,7 @@ local defaultAimbot = {
 	-- v3 新增
 	Method = "转角色（推荐）",   -- 转角色 / 转相机
 	LockMouse = false,          -- 转相机模式下是否冻结鼠标视角（默认关：靠渲染优先级就够了）
-	LockTime = 0.2,             -- 锁定后多久才允许换目标（0.35→0.2：死守时间减半，更跟手）
-	SwitchGain = 15,            -- 新目标要比当前优多少 % 才换（30→15：门槛减半，更容易换）
+	LockTime = 0.2,             -- 锁定后多久才允许换目标
 	SwitchIntent = 0.6,         -- 意图切换：准星偏离当前目标超过 FOV 的多少比例就判定"玩家想换人"，立刻换
 	Deadzone = 6,               -- 屏幕像素死区
 	YawOnly = true,             -- 只转水平（转角色时强制开）
@@ -375,17 +374,9 @@ local function pickTarget()
 		return current
 	end
 
-	-- 锁定期过了：新目标的优劣分要比当前目标高出「门槛」分才换
-	-- 例：门槛 15，当前目标 55 分，新目标 80 分 → 差 25 ≥ 15 → 换
-	--     门槛 15，当前目标 55 分，新目标 65 分 → 差 10 <  15 → 继续锁当前目标
-	local best = valid[1]
-	if best and best.char ~= current.char then
-		local gain = best.quality - current.quality
-		if gain >= (tonumber(Aimbot.SwitchGain) or 15) then
-			return best
-		end
-	end
-	return current
+	-- 锁定期过了：直接选最优目标（valid 已按 quality 排序，valid[1] 就是最好的）
+	-- 防横跳靠锁定期 + 意图切换两层，门槛不再需要
+	return valid[1]
 end
 
 -- ============ 鼠标视角冻结（可选）============
@@ -676,16 +667,6 @@ local uiOk, uiErr = pcall(function()
 	})
 
 	Tab:Slider({
-		Title = "换目标门槛(分)",
-		Desc = "新目标要比当前目标「好」多少分才换（满分100）。0 = 有更好的就换；调大更黏更稳",
-		Step = 5,
-		Value = { Min = 0, Max = 100, Default = Aimbot.SwitchGain or 15 },
-		Callback = function(v)
-			Aimbot.SwitchGain = tonumber(v) or 15
-		end
-	})
-
-	Tab:Slider({
 		Title = "意图切换灵敏度",
 		Desc = "准星偏离当前目标超过 FOV 的多少比例就判定「你想打别人」，立刻换到准星下最近的目标。\n0.6 = 偏过半屏才换（稳）；0.3 = 稍微偏就换（跟手）；0 = 关闭意图检测",
 		Step = 0.05,
@@ -764,4 +745,4 @@ if not uiOk then
 	warn("[自瞄类] Tab UI 创建失败:", uiErr)
 end
 
-print("[自瞄类] v3.5 已加载（意图切换 + 目标粘滞 + 帧率无关平滑）")
+print("[自瞄类] v3.6 已加载（意图切换 + 无门槛直选最优）")
