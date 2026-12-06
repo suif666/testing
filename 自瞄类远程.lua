@@ -1,4 +1,4 @@
--- 自瞄类 远程脚本 v3（解决屏幕抽搐 / 锁不住人）
+-- 自瞄类 远程脚本 v4（执行核心换成 Alacrity mousemoverel 鼠标吸附跟枪）
 --
 -- 依赖主脚本提供 AimbotTab：getgenv().Tabs.AimbotTab 或 getgenv().SutureAimbotTab
 --
@@ -63,7 +63,7 @@ local defaultAimbot = {
 	Smooth = 0.8, Prediction = 0.1,
 	LockStrength = 0.5, Priority = "准心优先",
 	-- v3 新增
-	Method = "转角色（推荐）",   -- 转角色 / 转相机
+	Method = "鼠标吸附（推荐）",   -- 鼠标吸附(mousemoverel) / 转相机回退
 	LockMouse = false,          -- 转相机模式下是否冻结鼠标视角（默认关：靠渲染优先级就够了）
 	LockTime = 0.35,            -- 锁定后多久才允许换目标
 	SwitchGain = 30,            -- 新目标要比当前优多少 % 才换
@@ -378,22 +378,6 @@ local function aimLoop(dt)
 	local cam = workspace.CurrentCamera
 	if not cam then return end
 
-	-- 玩家是否正在自己转视角。
-	-- 基线 lookRef 始终取"相机模块自己的输出"，而不是我们写进去的值 ——
-	-- 因为相机模块不认我们的写入，会逐帧还原，用我们的值当基线会误判成玩家输入。
-	local now = tick()
-	local camLook = cam.CFrame.LookVector
-	if lookRef then
-		local dot = lookRef:Dot(camLook)
-		if dot > 1 then dot = 1 elseif dot < -1 then dot = -1 end
-		local movedDeg = math.deg(math.acos(dot))
-		-- 阈值 0.3 度/帧（60fps 约 18 度/秒）：正常拖视角会超，相机模块自身的惯性不会
-		if movedDeg > 0.3 then
-			inputUntil = now + 0.15
-		end
-	end
-	lookRef = camLook   -- 基线 = 本帧相机模块的输出（下一帧与之比较，差值即玩家输入）
-
 	-- FOV 圈：只跟「显示FOV圈」绑定
 	if Aimbot.ShowFov then
 		pcall(function()
@@ -407,7 +391,6 @@ local function aimLoop(dt)
 
 	if not Aimbot.Enabled then
 		unlockTarget()
-		applyMouseLock(false)
 		return
 	end
 
@@ -418,7 +401,6 @@ local function aimLoop(dt)
 	end
 
 	-- 「随机」部位：只抽一次，之后整个锁定期固定
-	-- （v1 是每帧 math.random，瞄准点在头/躯干/HRP 之间乱跳，这是抽搐的一大来源）
 	if Aimbot.Part == "随机" then
 		if not lock.partName then
 			lock.partName = PART_POOL[math.random(1, #PART_POOL)]
@@ -434,7 +416,6 @@ local function aimLoop(dt)
 		return
 	end
 
-	-- 进锁定态（换目标时才真正执行内部逻辑）
 	lockTarget(cand)
 
 	local targetPos = cand.part.Position
@@ -442,8 +423,7 @@ local function aimLoop(dt)
 		targetPos = targetPos + cand.part.AssemblyLinearVelocity * Aimbot.Prediction
 	end
 
-	-- 死区：准星已经在目标身上就别再微调，否则就是高频细抖
-	-- 注意 Deadzone = 0 表示「关闭死区」，不能写成 screenDist <= 0 —— 否则瞄准正中时会被误判成"已在死区内"
+	-- 死区：准星已经在目标身上就别再微调
 	local dz = tonumber(Aimbot.Deadzone) or 0
 	if dz > 0 then
 		local screenPos = cam:WorldToViewportPoint(targetPos)
@@ -454,73 +434,39 @@ local function aimLoop(dt)
 		end
 	end
 
-	-- ══ 手感：吸附力度是唯一的总开关（对齐 v1 的操作习惯）══
-	-- 吸附力度 0~10 → s = 0~1。它同时决定两件事，这就是 v1 的做法：
-	--   ① 静止时收敛多快   ② 你自己拖视角时它让多少
-	-- 默认 s=0.5 时的表现对齐 v1：静止约每帧吃 0.68 误差，拖动中约 0.41。
-	-- （v3.1 的错在于把乘数一层层叠起来，又给"跟手"默认 70% 让位，
-	--   结果静止时只剩 0.04，比 v1 弱 20 倍 → 手感发飘不跟手。）
+	-- ══ 手感：吸附力度是唯一的总开关 ══
+	-- 每帧把准星往目标方向拉「误差的一部分」，mousemoverel 驱动鼠标，
+	-- 玩家能看见准星移动，跟手、可打断（Alacrity 手感）
 	local s = math.clamp(tonumber(Aimbot.LockStrength) or 0.5, 0, 1)
-	if s <= 0 then return end            -- 力度 0 = 完全不吸（等于关掉）
+	if s <= 0 then return end
 
-	-- ① 基准速度：先定"60fps 下每帧吃掉多少误差"，再换算成与帧率无关的速率。
-	--    这样 60Hz 和 240Hz 时间常数一致，且只吃剩余误差的一部分 → 永不过冲。
+	-- 帧率无关的收敛速率（60fps 基准换算）
 	local frameFrac = math.min(0.95, s * 1.6)
 	local rate = -60 * math.log(1 - frameFrac)
 	local alpha = 1 - math.exp(-rate * math.clamp(dt, 0, 0.1))
-	-- 平滑度只做细调：0.1 → ×0.325，1 → ×1
+	-- 平滑度细调：0.1 → ×0.325，1 → ×1
 	alpha = alpha * (0.25 + 0.75 * math.clamp(tonumber(Aimbot.Smooth) or 0.8, 0, 1))
-
-	-- ② 拖动时让位：力度越大越不让（v1 里 LockStrength 就是这个作用）
-	--    力度 10 → 完全不让位；力度 5 → 让掉 40%；力度 2 → 让掉 64%
-	if now < inputUntil then
-		alpha = alpha * (0.2 + 0.8 * s)
-	end
-
 	if alpha > 1 then alpha = 1 end
 	if alpha <= 0 then return end
 
-	local method = Aimbot.Method or "转角色（推荐）"
-	if method == "转角色（推荐）" then
-		---------- 转角色：相机是游戏自己在跟随，不存在抢占 ----------
-		applyMouseLock(false)
-		local hrp = myChar:FindFirstChild("HumanoidRootPart")
-		if not hrp then return end
+	local targetScreen = cam:WorldToViewportPoint(targetPos)
+	local center = cam.ViewportSize / 2
+	local dx = (targetScreen.X - center.X)
+	local dy = (targetScreen.Y - center.Y)
 
-		-- Y 抹成 0：只修水平偏航，绝不动俯仰 → 目标跳/被打飞不会引起俯仰过冲
-		local dx = targetPos.X - hrp.Position.X
-		local dz = targetPos.Z - hrp.Position.Z
-		if math.abs(dx) + math.abs(dz) < 0.05 then return end
-		local flat = Vector3.new(dx, 0, dz).Unit
-		local want = CFrame.new(hrp.Position, hrp.Position + flat)
-		pcall(function()
-			hrp.CFrame = hrp.CFrame:Lerp(want, alpha)
-		end)
+	-- 吸附：移动鼠标 = 移动准星。乘以 alpha（收敛系数），拖动中自然让位
+	local mx = dx * alpha
+	local my = dy * alpha
+	if math.abs(mx) < 0.01 and math.abs(my) < 0.01 then return end
+
+	if mousemoverel then
+		mousemoverel(mx, my)
 	else
-		---------- 转相机：绑定在相机之后，是这一帧最后一次写相机 ----------
-		applyMouseLock(Aimbot.LockMouse == true)
+		-- 无 mousemoverel 的执行器自动回退：直接转相机
 		local targetCF = CFrame.new(cam.CFrame.Position, targetPos)
-
-		-- 钳制 pitch 在 ±80 度，杜绝过冲翻转
-		local look = targetCF.LookVector
-		local flatLen = math.sqrt(look.X * look.X + look.Z * look.Z)
-		local pitch = math.deg(math.atan(look.Y, flatLen))
-		if pitch > 80 or pitch < -80 then
-			local clamped = math.clamp(pitch, -80, 80)
-			local yaw = math.atan(-look.X, -look.Z)
-			local cp = math.cos(math.rad(clamped))
-			local dir = Vector3.new(-math.sin(yaw) * cp, math.sin(math.rad(clamped)), -math.cos(yaw) * cp)
-			targetCF = CFrame.new(cam.CFrame.Position, cam.CFrame.Position + dir)
-		end
-
 		pcall(function()
 			cam.CFrame = cam.CFrame:Lerp(targetCF, alpha)
 		end)
-		-- 注意：这里绝对不要更新 lookRef。
-		-- 游戏相机模块并不知道我们写过相机，它下一帧仍按自己的内部状态算，
-		-- 于是每帧都会把我们转的角度"还原"回去。若把 lookRef 设成我们写的值，
-		-- 下一帧就会把这个还原误判成"玩家在转视角" → 自瞄每帧主动让位 → 自己把自己掐虚。
-		-- 只对比相机模块自己前后两帧的输出，那才是纯粹的玩家输入。
 	end
 end
 
@@ -560,26 +506,15 @@ local uiOk, uiErr = pcall(function()
 	})
 
 	Tab:Dropdown({
-		Title = "瞄准方式",
-		Desc = "转角色最稳（相机没人抢）；转相机保留自由视角；某个游戏不生效就换另一个",
-		Values = { "转角色（推荐）", "转相机" },
-		Value = Aimbot.Method or "转角色（推荐）",
+		Title = "回退方式",
+		Desc = "默认走 mousemoverel 鼠标吸附（Alacrity 手感）。执行器不支持 mousemoverel 时回退到转相机",
+		Values = { "鼠标吸附（推荐）", "转相机" },
+		Value = Aimbot.Method or "鼠标吸附（推荐）",
 		Callback = function(v)
 			Aimbot.Method = v
 			unlockTarget()
 			lock.cache = {}
 			lock.cacheAt = 0
-		end
-	})
-
-	Tab:Toggle({
-		Title = "冻结鼠标视角",
-		Desc = "仅转相机模式有效。开启后自瞄期间无法自己转视角（否则不需要开，渲染优先级已经能防抢）",
-		Type = "Checkbox",
-		Value = Aimbot.LockMouse or false,
-		Callback = function(s2)
-			Aimbot.LockMouse = s2
-			if not s2 then applyMouseLock(false) end
 		end
 	})
 
@@ -715,4 +650,4 @@ if not uiOk then
 	warn("[自瞄类] Tab UI 创建失败:", uiErr)
 end
 
-print("[自瞄类] v3 已加载（转角色/转相机双模式 + 目标粘滞 + 帧率无关平滑）")
+print("[自瞄类] v4 已加载（Alacrity 鼠标吸附 + 目标粘滞 + 帧率无关平滑）")
