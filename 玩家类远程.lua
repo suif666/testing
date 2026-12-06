@@ -142,6 +142,187 @@ lp.CharacterAdded:Connect(function(char)
     end)
 end)
 
+-- ============ 反布娃娃 / 防布娃娃 ============
+-- 来源：nf_cs / nf_rivals（CSGO / Rivals）提取，改成通用版
+-- 两层防护：
+--   策略 A（游戏专用）：hook ReplicatedStorage.Modules.Ragdoll 的 activate/activateServer
+--              （CSGO / Rivals 这类把布娃娃逻辑放在这个模块的游戏直接拦断）
+--   策略 B（通用兜底）：Humanoid 层 —— SetStateEnabled(Ragdoll,false) +
+--              StateChanged 强制拉回 + 清理 Ragdoll 相关实例
+-- 哪个游戏用哪套，自动探测，都不依赖也能跑（纯 Humanoid 方案兜底）
+getgenv().SutureRagdollCfg = getgenv().SutureRagdollCfg or {}
+local RagdollCfg = getgenv().SutureRagdollCfg
+if RagdollCfg.Enabled == nil then RagdollCfg.Enabled = false end
+if RagdollCfg.StandUp == nil then RagdollCfg.StandUp = false end
+
+-- 防重复注册：同一会话只 hook 一次（远程脚本可能被重复执行）
+getgenv().__SUTURE_RAGDOLL_HOOKED = getgenv().__SUTURE_RAGDOLL_HOOKED or false
+
+local function hookGameRagdollModule()
+    -- 策略 A：游戏专用 Modules.Ragdoll hook
+    local RS = game:GetService("ReplicatedStorage")
+    local okMod, ragdollMod = pcall(function()
+        return RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Ragdoll")
+    end)
+    if not okMod or not ragdollMod then
+        return false  -- 这游戏没有 Modules.Ragdoll，走策略 B
+    end
+
+    local okReq, req = pcall(function()
+        if type(require) == "function" then
+            return require(ragdollMod)
+        end
+    end)
+    if not okReq or type(req) ~= "table" then
+        return false
+    end
+
+    local origActivate = req.activate
+    local origActivateServer = req.activateServer
+
+    if type(origActivate) == "function" then
+        req.activate = function(char, humanoid, ...)
+            if RagdollCfg.Enabled and humanoid then
+                return  -- 拦截：不进布娃娃
+            end
+            return origActivate(char, humanoid, ...)
+        end
+    end
+
+    if type(origActivateServer) == "function" then
+        req.activateServer = function(char, humanoid, ...)
+            if RagdollCfg.Enabled and humanoid then
+                return
+            end
+            return origActivateServer(char, humanoid, ...)
+        end
+    end
+
+    return true
+end
+
+-- 策略 B：Humanoid 层通用防护
+local ragdollConns = {}
+
+local function clearRagdollState(h)
+    if not h then return end
+    pcall(function()
+        h:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+        h:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+        if h:GetState() == Enum.HumanoidStateType.Ragdoll then
+            h:ChangeState(Enum.HumanoidStateType.GettingUp)
+            h:ChangeState(Enum.HumanoidStateType.Running)
+        end
+    end)
+    -- 清理角色上的 Ragdoll 相关实例
+    local char = h.Parent
+    if char then
+        for _, name in ipairs({ "Ragdoll", "Stun", "RotateDisabled", "RagdollWakeupImmunity", "Injured", "Crawling" }) do
+            local inst = char:FindFirstChild(name)
+            if inst then
+                pcall(function() inst:Destroy() end)
+            end
+        end
+        -- 拆掉布娃娃关节约束
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            for _, c in ipairs(hrp:GetChildren()) do
+                if c:IsA("BallSocketConstraint") or tostring(c.Name):find("CacheAttachment") then
+                    pcall(function() c:Destroy() end)
+                end
+            end
+        end
+    end
+end
+
+local function applyRagdollProtection(enabled)
+    RagdollCfg.Enabled = enabled
+
+    -- 断开旧连接
+    for _, conn in ipairs(ragdollConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(ragdollConns)
+
+    if not enabled then
+        return
+    end
+
+    -- 策略 A hook（游戏专用）
+    hookGameRagdollModule()
+
+    -- 策略 B 兜底（Humanoid 层，所有游戏生效）
+    local function protectHum(h)
+        if not h then return end
+        pcall(function()
+            h:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+        end)
+        local conn = h.StateChanged:Connect(function(_, newState)
+            if RagdollCfg.Enabled and newState == Enum.HumanoidStateType.Ragdoll then
+                clearRagdollState(h)
+            end
+        end)
+        table.insert(ragdollConns, conn)
+    end
+
+    local char = lp.Character
+    if char then
+        protectHum(char:FindFirstChildOfClass("Humanoid"))
+    end
+
+    local conn = lp.CharacterAdded:Connect(function(newChar)
+        task.wait(0.5)
+        protectHum(newChar:FindFirstChildOfClass("Humanoid"))
+    end)
+    table.insert(ragdollConns, conn)
+
+    -- 每帧兜底（防游戏反复重置状态）
+    local heartbeat
+    heartbeat = RunService.Heartbeat:Connect(function()
+        if not RagdollCfg.Enabled then
+            heartbeat:Disconnect()
+            return
+        end
+        local c = lp.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        if h then
+            local st = pcall(function() return h:GetState() end) and h:GetState() or nil
+            if st == Enum.HumanoidStateType.Ragdoll then
+                clearRagdollState(h)
+            end
+        end
+    end)
+    table.insert(ragdollConns, heartbeat)
+end
+
+local function standUp()
+    local c = lp.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    if not h then return end
+    pcall(function()
+        h.PlatformStand = false
+        h:ChangeState(Enum.HumanoidStateType.GettingUp)
+        h:SetStateEnabled(Enum.HumanoidStateType.Freefall, true)
+        h:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+        h:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+        h:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+        h:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
+    end)
+    clearRagdollState(h)
+end
+
+-- 加载时如果上次是开着的，直接补上
+if RagdollCfg.Enabled then
+    task.spawn(function()
+        local char = lp.Character or lp.CharacterAdded:Wait()
+        char:WaitForChild("Humanoid", 8)
+        task.wait(0.2)
+        if RagdollCfg.Enabled then
+            applyRagdollProtection(true)
+        end
+    end)
+end
+
 -- ============ 玩家增强配置 ============
 local defaultPlayerExtra = {
     InfJump = false, Noclip = false,
@@ -460,6 +641,27 @@ end
 -- ============ UI（折叠分组） ============
 local uiOk, uiErr = pcall(function()
     local moveSec = Tab:Section({ Title = "移动属性", Icon = "settings", Opened = true })
+
+    local protectSec = Tab:Section({ Title = "防护属性", Icon = "shield", Opened = true })
+
+    protectSec:Toggle({
+        Title = "防布娃娃",
+        Desc = "被打倒不会进入布娃娃状态（来源：nf_cs / nf_rivals 提取）\n策略A：hook 游戏 Modules.Ragdoll（CSGO/Rivals 专用）\n策略B：Humanoid 状态强制拉回（通用兜底）",
+        Type = "Checkbox",
+        Value = RagdollCfg.Enabled or false,
+        Callback = function(s)
+            applyRagdollProtection(s)
+        end
+    })
+
+    protectSec:Button({
+        Title = "站起来",
+        Desc = "立刻解除布娃娃/倒地状态并清理相关实例",
+        Callback = function()
+            standUp()
+        end
+    })
+
 
     local walkSpeedSlider = moveSec:Slider({
         Title = "移动速度",
